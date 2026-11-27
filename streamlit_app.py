@@ -1373,96 +1373,313 @@ def analyze_tce_investment(tce_df, race_no):
         "latest_time": latest_time
     }
 
-def print_tce_combo_top(top_n=25, time_delay_sec=10):
-    """
-    顯示三重彩頭 top_n 組：
-    組合 / 賠率 / 一分鐘投注 / 三分鐘投注（table 內 bar）
-    """
-    odds_df = st.session_state.get("tce_combo_odds_df", pd.DataFrame())
-    inv_df = st.session_state.get("tce_combo_inv_df", pd.DataFrame())
 
-    if odds_df is None or odds_df.empty:
-        st.info("三重彩組合數據尚未載入。")
-        return None
+# ============================================================
+# TCE Top Ranking
+# ============================================================
 
-    one_min_rows = max(1, int(60 / time_delay_sec))
-    three_min_rows = max(1, one_min_rows * 3)
+def top_tce(tce_df, race_no):
 
-    latest_odds = odds_df.iloc[-1].dropna()
-    if latest_odds.empty:
-        st.info("暫時沒有有效三重彩賠率。")
-        return None
+    result = {
+        "main_table": None,
+        "plus_table": None,
+        "plus_df": None,
+        "notice_table": None
+    }
 
-    latest_inv = inv_df.iloc[-1] if (inv_df is not None and not inv_df.empty) else pd.Series(dtype=float)
+    # --------------------------------------------------------
+    # 1. 檢查資料
+    # --------------------------------------------------------
 
-    if inv_df is not None and not inv_df.empty:
-        idx_1 = max(0, len(inv_df) - 1 - one_min_rows)
-        idx_3 = max(0, len(inv_df) - 1 - three_min_rows)
-        inv_1min_ago = inv_df.iloc[idx_1]
-        inv_3min_ago = inv_df.iloc[idx_3]
-    else:
-        inv_1min_ago = pd.Series(dtype=float)
-        inv_3min_ago = pd.Series(dtype=float)
+    if (
+        tce_df is None
+        or tce_df.empty
+        or not isinstance(tce_df.columns, pd.MultiIndex)
+    ):
+        return result
 
-    rows = []
-    for comb, odds in latest_odds.items():
-        try:
-            odds_val = float(odds)
-        except (TypeError, ValueError):
-            continue
-        if not np.isfinite(odds_val) or odds_val <= 0:
-            continue
+    df = tce_df.copy()
 
-        cur_inv = pd.to_numeric(latest_inv.get(comb, np.nan), errors="coerce")
-        inv1 = pd.to_numeric(inv_1min_ago.get(comb, np.nan), errors="coerce")
-        inv3 = pd.to_numeric(inv_3min_ago.get(comb, np.nan), errors="coerce")
+    HK_TZ = timezone(timedelta(hours=8))
 
-        change_1 = cur_inv - inv1 if pd.notna(cur_inv) and pd.notna(inv1) else (cur_inv if pd.notna(cur_inv) else 0.0)
-        change_3 = cur_inv - inv3 if pd.notna(cur_inv) and pd.notna(inv3) else (cur_inv if pd.notna(cur_inv) else 0.0)
-
-        change_1 = float(change_1) if pd.notna(change_1) and change_1 > 0 else 0.0
-        change_3 = float(change_3) if pd.notna(change_3) and change_3 > 0 else 0.0
-
-        rows.append({
-            "組合": str(comb),
-            "賠率": round(odds_val, 1),
-            "一分鐘投注": round(change_1, 2),
-            "三分鐘投注": round(change_3, 2),
-        })
-
-    if not rows:
-        st.info("沒有可顯示的三重彩組合。")
-        return None
-
-    result_df = pd.DataFrame(rows)
-    result_df = result_df.sort_values(
-        by=["賠率", "一分鐘投注"],
-        ascending=[True, False],
-        kind="mergesort",
-    ).head(top_n).reset_index(drop=True)
-
-    display_df = result_df[["組合", "賠率", "一分鐘投注", "三分鐘投注"]].copy()
-
-    styled = (
-        display_df.style
-        .format({
-            "賠率": "{:.1f}",
-            "一分鐘投注": "{:.2f}k",
-            "三分鐘投注": "{:.2f}k",
-        })
-        .bar(
-            subset=["一分鐘投注", "三分鐘投注"],
-            color="rgba(173, 216, 230, 0.5)",
+    def normalize_index(index):
+        index = pd.DatetimeIndex(
+            pd.to_datetime(index, errors="coerce")
         )
-        .hide(axis="index")
-        .set_table_attributes('style="width:100%; border-collapse:collapse;"')
-    )
 
-    st.markdown("### 🎯 三重彩頭 25 組合（賠率 + 資金流入）")
-    st.write(styled.to_html(), unsafe_allow_html=True)
-    st.caption("投注額由總池 ÷ 賠率反推（單位 k）；一分鐘／三分鐘為相對歷史增量（只顯示正數）。")
+        if index.tz is not None:
+            index = index.tz_convert(HK_TZ).tz_localize(None)
 
-    return result_df
+        return index
+
+    df.index = normalize_index(df.index)
+
+    df = df.loc[~df.index.isna()]
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+
+    if df.empty:
+        return result
+
+    # --------------------------------------------------------
+    # 2. 整理每匹馬的三個名次投注額
+    # --------------------------------------------------------
+
+    horse_columns = {}
+
+    for col in df.columns:
+
+        if not isinstance(col, tuple) or len(col) < 2:
+            continue
+
+        horse_no = normalize_tce_horse_no(col[0])
+
+        if horse_no:
+            horse_columns.setdefault(horse_no, []).append(col)
+
+    if not horse_columns:
+        return result
+
+    # 將第一、第二、第三名投注額加總
+    total_df = pd.DataFrame(index=df.index)
+
+    for horse_no, columns in horse_columns.items():
+
+        values = df[columns].apply(
+            pd.to_numeric,
+            errors="coerce"
+        )
+        total_df[horse_no] = values.sum(
+            axis=1,
+            min_count=1)
+
+    total_df = total_df.fillna(0)
+    # --------------------------------------------------------
+    # 3. 取得最初、目前、一分鐘及三分鐘前的投注額
+    # --------------------------------------------------------
+
+    latest_time = total_df.index[-1]
+    def snapshot_at_or_before(target_time):
+        available = total_df[total_df.index <= target_time]
+        if available.empty:
+            return total_df.iloc[0]
+
+        return available.iloc[-1]
+
+    first_row = total_df.iloc[0]
+    last_row = total_df.iloc[-1]
+
+    one_min_row = snapshot_at_or_before(latest_time - pd.Timedelta(minutes=1))
+    three_min_row = snapshot_at_or_before(latest_time - pd.Timedelta(minutes=3))
+
+    # --------------------------------------------------------
+    # 4. 計算不同時間的排名
+    # --------------------------------------------------------
+
+    def calculate_rank(row):
+        return (
+            pd.to_numeric(row, errors="coerce")
+            .fillna(0)
+            .rank(method="min", ascending=False)
+            .astype(int)
+        )
+
+    initial_rank = calculate_rank(first_row)
+    current_rank = calculate_rank(last_row)
+    previous_rank = calculate_rank(one_min_row)
+
+    # 排名格式：1(+2)、3(-1)、5(0)
+    def rank_change_text(old_rank, new_rank):
+        change = int(old_rank) - int(new_rank)
+        change_text = (
+            f"+{change}" if change > 0
+            else str(change))
+
+        return f"{int(old_rank)}({change_text})"
+    # --------------------------------------------------------
+    # 5. 取得 WIN 賠率作參考
+    # --------------------------------------------------------
+    win_df = st.session_state.get("odds_dict", {}).get("WIN", pd.DataFrame())
+
+    if isinstance(win_df, pd.DataFrame) and not win_df.empty:
+
+        win_history = win_df.copy()
+        win_history.index = normalize_index(win_history.index)
+        win_history = win_history.loc[
+            ~win_history.index.isna()
+        ].sort_index()
+
+    else:
+        win_history = pd.DataFrame()
+
+    def get_win_odds_at(target_time):
+        if win_history.empty:
+            return {}
+       
+        available = win_history[win_history.index <= target_time]
+        if available.empty:
+            return {}
+
+        row = available.iloc[-1]
+        odds_map = {}
+
+        for horse_no, odds in row.items():
+            horse_no = normalize_tce_horse_no(horse_no)
+            if not horse_no:
+                continue
+
+            try:
+                odds_map[horse_no] = float(odds)
+            except (TypeError, ValueError):
+                continue
+
+        return odds_map
+
+    initial_odds_map = get_win_odds_at(total_df.index[0])
+    current_odds_map = get_win_odds_at(latest_time)
+    horse_name_map = get_tce_horse_metadata(race_no)
+    # --------------------------------------------------------
+    # 6. 建立排名表
+    # --------------------------------------------------------
+    rows = []
+    for horse_no in total_df.columns:
+
+        latest_amount = float(last_row[horse_no])
+        initial_amount = float(first_row[horse_no])
+
+        one_min_amount = float(one_min_row[horse_no])
+        three_min_amount = float(three_min_row[horse_no])
+
+        now_rank = int(current_rank[horse_no])
+        first_rank = int(initial_rank[horse_no])
+        prev_rank = int(previous_rank[horse_no])
+        
+        rows.append({
+            "馬號": horse_no,
+            "馬名": horse_name_map.get(
+                horse_no, ""
+            ),
+            "賠率": current_odds_map.get(
+                horse_no, np.nan
+            ),
+            "最初賠率": initial_odds_map.get(
+                horse_no, np.nan
+            ),
+            "排名": now_rank,
+            "最初排名": rank_change_text(
+                first_rank, now_rank
+            ),
+            "上一次排名": rank_change_text(
+                prev_rank, now_rank
+            ),
+            # 所有金額統一使用 K
+            "投注變化": (
+                latest_amount - initial_amount
+            ) / 1000,
+            "投注": latest_amount / 1000,
+            "一分鐘投注": (
+                latest_amount - one_min_amount
+            ) / 1000,
+            "三分鐘投注": (
+                latest_amount - three_min_amount
+            ) / 1000
+        })
+    final_df = pd.DataFrame(rows)
+    # --------------------------------------------------------
+    # 7. 排序
+    # --------------------------------------------------------
+    final_df = final_df.sort_values(
+        by=["排名", "賠率"],
+        ascending=[True, True],
+        na_position="last",
+        kind="mergesort"
+    ).reset_index(drop=True)
+
+    # --------------------------------------------------------
+    # 8. 找出排名上升的馬匹
+    # --------------------------------------------------------
+    rows_with_plus = final_df[
+        final_df["最初排名"].astype(str).str.contains(
+            r"\+"
+        )
+        |
+        final_df["上一次排名"].astype(str).str.contains(
+            r"\+"
+        )
+    ][
+        [
+            "馬號",
+            "馬名",
+            "賠率",
+            "最初排名",
+            "上一次排名",
+            "投注變化",
+            "一分鐘投注",
+            "三分鐘投注"
+        ]
+    ]
+    # --------------------------------------------------------
+    # 9. Styling
+    # --------------------------------------------------------
+    styled_df = final_df.style.format({
+        "賠率": lambda x: format_tce_odds(x),
+        "最初賠率": lambda x: format_tce_odds(x),
+        "投注變化": "{:,.2f}k",
+        "投注": "{:,.2f}k",
+        "一分鐘投注": "{:,.2f}k",
+        "三分鐘投注": "{:,.2f}k"
+    }).map(
+        highlight_change,
+        subset=["最初排名", "上一次排名"]
+    ).bar(
+        subset=[
+            "投注變化",
+            "一分鐘投注",
+            "三分鐘投注"
+        ],
+        color="rgba(173, 216, 230, 0.5)"
+    ).hide(axis="index")
+    result["main_table"] = styled_df
+    result["plus_df"] = final_df
+    if not rows_with_plus.empty:
+        styled_plus = rows_with_plus.style.format({
+            "賠率": lambda x: format_tce_odds(x),
+            "投注變化": "{:,.2f}k",
+            "一分鐘投注": "{:,.2f}k",
+            "三分鐘投注": "{:,.2f}k"
+        }).map(
+            highlight_change,
+            subset=["最初排名", "上一次排名"]
+        ).bar(
+            subset=[
+                "投注變化",
+                "一分鐘投注",
+                "三分鐘投注"
+            ],
+            color="rgba(173, 216, 230, 0.5)"
+        ).hide(axis="index")
+        result["plus_table"] = styled_plus
+    return result
+
+# ============================================================
+# 顯示 TCE Top
+# ============================================================
+
+def print_top_tce(tce_df, race_no):
+    tables = top_tce(tce_df, race_no)
+    if tables["main_table"] is None:
+        st.info("暫時沒有足夠的 TCE 排名資料。")
+        return
+    st.markdown("### 三重彩 (TCE) 投注排名")
+    st.caption(
+        "排名按每匹馬第一、第二、第三名投注額總和計算。"
+        "一分鐘投注及三分鐘投注均表示該段時間內的投注變化。")
+
+    st.write(tables["main_table"].to_html(),unsafe_allow_html=True)
+    if tables["plus_table"] is not None:
+        st.markdown("#### 📈 排名上升的馬匹")
+        st.write(tables["plus_table"].to_html(),unsafe_allow_html=True)
+
 # ==================== 3. 繪圖函數 (簡化版) ====================
 def print_bar_chart(time_now):
   post_time = st.session_state.post_time_dict[race_no]
@@ -4285,7 +4502,8 @@ if monitoring_on:
                 request_tce_investment(Date,place,race_no,time_now)
                 tce_df = st.session_state.get("tce_investment_df", pd.DataFrame())
                 tce_result = analyze_tce_investment(tce_df, race_no)
-                print_tce_combo_top()
+                if tce_df is not None and not tce_df.empty:
+                    print_top_tce(tce_df, race_no)
                 
             if show_top:
                 st.markdown("### 連贏賠率排名")
