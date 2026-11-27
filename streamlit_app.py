@@ -1373,7 +1373,96 @@ def analyze_tce_investment(tce_df, race_no):
         "latest_time": latest_time
     }
 
+def print_tce_combo_top(top_n=25, time_delay_sec=10):
+    """
+    顯示三重彩頭 top_n 組：
+    組合 / 賠率 / 一分鐘投注 / 三分鐘投注（table 內 bar）
+    """
+    odds_df = st.session_state.get("tce_combo_odds_df", pd.DataFrame())
+    inv_df = st.session_state.get("tce_combo_inv_df", pd.DataFrame())
 
+    if odds_df is None or odds_df.empty:
+        st.info("三重彩組合數據尚未載入。")
+        return None
+
+    one_min_rows = max(1, int(60 / time_delay_sec))
+    three_min_rows = max(1, one_min_rows * 3)
+
+    latest_odds = odds_df.iloc[-1].dropna()
+    if latest_odds.empty:
+        st.info("暫時沒有有效三重彩賠率。")
+        return None
+
+    latest_inv = inv_df.iloc[-1] if (inv_df is not None and not inv_df.empty) else pd.Series(dtype=float)
+
+    if inv_df is not None and not inv_df.empty:
+        idx_1 = max(0, len(inv_df) - 1 - one_min_rows)
+        idx_3 = max(0, len(inv_df) - 1 - three_min_rows)
+        inv_1min_ago = inv_df.iloc[idx_1]
+        inv_3min_ago = inv_df.iloc[idx_3]
+    else:
+        inv_1min_ago = pd.Series(dtype=float)
+        inv_3min_ago = pd.Series(dtype=float)
+
+    rows = []
+    for comb, odds in latest_odds.items():
+        try:
+            odds_val = float(odds)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(odds_val) or odds_val <= 0:
+            continue
+
+        cur_inv = pd.to_numeric(latest_inv.get(comb, np.nan), errors="coerce")
+        inv1 = pd.to_numeric(inv_1min_ago.get(comb, np.nan), errors="coerce")
+        inv3 = pd.to_numeric(inv_3min_ago.get(comb, np.nan), errors="coerce")
+
+        change_1 = cur_inv - inv1 if pd.notna(cur_inv) and pd.notna(inv1) else (cur_inv if pd.notna(cur_inv) else 0.0)
+        change_3 = cur_inv - inv3 if pd.notna(cur_inv) and pd.notna(inv3) else (cur_inv if pd.notna(cur_inv) else 0.0)
+
+        change_1 = float(change_1) if pd.notna(change_1) and change_1 > 0 else 0.0
+        change_3 = float(change_3) if pd.notna(change_3) and change_3 > 0 else 0.0
+
+        rows.append({
+            "組合": str(comb),
+            "賠率": round(odds_val, 1),
+            "一分鐘投注": round(change_1, 2),
+            "三分鐘投注": round(change_3, 2),
+        })
+
+    if not rows:
+        st.info("沒有可顯示的三重彩組合。")
+        return None
+
+    result_df = pd.DataFrame(rows)
+    result_df = result_df.sort_values(
+        by=["賠率", "一分鐘投注"],
+        ascending=[True, False],
+        kind="mergesort",
+    ).head(top_n).reset_index(drop=True)
+
+    display_df = result_df[["組合", "賠率", "一分鐘投注", "三分鐘投注"]].copy()
+
+    styled = (
+        display_df.style
+        .format({
+            "賠率": "{:.1f}",
+            "一分鐘投注": "{:.2f}k",
+            "三分鐘投注": "{:.2f}k",
+        })
+        .bar(
+            subset=["一分鐘投注", "三分鐘投注"],
+            color="rgba(173, 216, 230, 0.5)",
+        )
+        .hide(axis="index")
+        .set_table_attributes('style="width:100%; border-collapse:collapse;"')
+    )
+
+    st.markdown("### 🎯 三重彩頭 25 組合（賠率 + 資金流入）")
+    st.write(styled.to_html(), unsafe_allow_html=True)
+    st.caption("投注額由總池 ÷ 賠率反推（單位 k）；一分鐘／三分鐘為相對歷史增量（只顯示正數）。")
+
+    return result_df
 # ==================== 3. 繪圖函數 (簡化版) ====================
 def print_bar_chart(time_now):
   post_time = st.session_state.post_time_dict[race_no]
@@ -4196,6 +4285,7 @@ if monitoring_on:
                 request_tce_investment(Date,place,race_no,time_now)
                 tce_df = st.session_state.get("tce_investment_df", pd.DataFrame())
                 tce_result = analyze_tce_investment(tce_df, race_no)
+                print_tce_combo_top()
                 
             if show_top:
                 st.markdown("### 連贏賠率排名")
