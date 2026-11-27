@@ -977,7 +977,7 @@ def request_tce_investment(
         # ==================================================
 
         st.session_state["tce_investment_df"] = tce_df
-
+        st.write(tce_df)
         return tce_df
 
     except Exception as e:
