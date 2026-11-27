@@ -881,8 +881,6 @@ def request_tce_investment(
         # ==================================================
         # 整理每匹馬的三個名次投注額
         # ==================================================
-        st.write("TCEInvest raw sample:")
-        st.json(tce_pool["oddsNodes"][:3])
         tce_values = {}
 
         for node in tce_pool["oddsNodes"]:
