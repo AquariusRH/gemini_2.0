@@ -4503,8 +4503,8 @@ if monitoring_on:
                 request_tce_investment(Date,place,race_no,time_now)
                 tce_df = st.session_state.get("tce_investment_df", pd.DataFrame())
                 tce_result = analyze_tce_investment(tce_df, race_no)
-                if tce_df is not None and not tce_df.empty:
-                    print_top_tce(tce_df, race_no)
+                #if tce_df is not None and not tce_df.empty:
+                    #print_top_tce(tce_df, race_no)
                 
             if show_top:
                 st.markdown("### 連贏賠率排名")
