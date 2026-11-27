@@ -93,6 +93,7 @@ def init_session_state():
         'horse_history': {},
         'high_moneyflow_alerts': pd.DataFrame(columns=["分鐘","時間", "馬號", "當刻賠率", "moneyflow"]),
         'tce_investment_df': pd.DataFrame(),
+        'tce_combo_dict': {"odds": pd.DataFrame(), "investment": pd.DataFrame()},
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -977,7 +978,7 @@ def request_tce_investment(
         # ==================================================
 
         st.session_state["tce_investment_df"] = tce_df
-        st.write(tce_df)
+
         return tce_df
 
     except Exception as e:
