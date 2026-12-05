@@ -3304,6 +3304,314 @@ def render_qin_overall_heat_table(
 
     latest_ts = all_ts[-1].strftime("%H%M%S")
     st.plotly_chart(fig_heat, width="stretch",key=f"qin_table_{race_no}_{time_now.strftime('%H%M%S')}_{latest_ts}")
+
+def print_henery_model_tri(gamma=1.18):
+    """
+    單T (TRI / Trio) Henery Model
+    - 以獨贏機率推算理論 Trio 機率（6 個名次順序加總）
+    - 找出過熱組合 (Value < 0.9)
+    - 不產生 Heatmap
+    """
+
+    # =========================================================
+    # 1. 時間處理
+    # =========================================================
+    HK_TZ = timezone(timedelta(hours=8))
+    now = datetime.now(HK_TZ)
+
+    post_time_raw = st.session_state.post_time_dict.get(race_no)
+
+    if post_time_raw:
+        post_time = (
+            post_time_raw.replace(tzinfo=HK_TZ)
+            if post_time_raw.tzinfo is None
+            else post_time_raw
+        )
+        seconds_left = (post_time - now).total_seconds()
+        time_str = (
+            "🏁 已開跑"
+            if seconds_left <= 0
+            else f"⏳ 離開跑 {int(seconds_left // 60)} 分"
+        )
+    else:
+        time_str = "未載入"
+
+    last_upd = (
+        st.session_state.last_update.strftime('%H:%M:%S')
+        if st.session_state.get('last_update')
+        else "N/A"
+    )
+
+    st.markdown(f"#### {time_str} ｜ 📟 數據最後同步: `{last_upd}`")
+
+    # =========================================================
+    # 2. 數據檢查
+    # =========================================================
+    if 'odds_dict' not in st.session_state:
+        st.warning("尚無賠率資料")
+        return pd.DataFrame()
+
+    win_df = st.session_state.odds_dict.get('WIN')
+    tri_df = st.session_state.odds_dict.get('TRI')
+
+    if (
+        win_df is None or tri_df is None
+        or win_df.empty or tri_df.empty
+    ):
+        st.warning("需要 WIN 與 TRI 賠率資料才能計算單T Henery Model。請確認已啟動監控並包含 TRI。")
+        return pd.DataFrame()
+
+    # =========================================================
+    # 3. 處理 WIN 獨贏賠率 → 正規化機率
+    # =========================================================
+    latest_win = win_df.iloc[-1]
+
+    win_probs = {}
+    win_odds_map = {}
+    inv_sum = 0.0
+
+    for col, odds in latest_win.items():
+        try:
+            h_num = int(float(str(col).strip()))
+            val = pd.to_numeric(odds, errors='coerce')
+
+            if pd.notna(val) and val > 0 and np.isfinite(val):
+                win_probs[h_num] = 1.0 / val
+                win_odds_map[h_num] = float(val)
+                inv_sum += 1.0 / val
+        except (ValueError, TypeError):
+            continue
+
+    if inv_sum == 0:
+        return pd.DataFrame()
+
+    for h in win_probs:
+        win_probs[h] /= inv_sum
+
+    horses = sorted(win_probs.keys())
+
+    # =========================================================
+    # 4. 處理 TRI 單T 賠率（不排序，combString 已升序）
+    # =========================================================
+    latest_tri = tri_df.iloc[-1]
+    actual_tri = {}
+
+    for comb_col, odds in latest_tri.items():
+        val = pd.to_numeric(odds, errors='coerce')
+
+        if pd.notna(val) and val > 0 and np.isfinite(val):
+            nums = re.findall(r'\d+', str(comb_col))
+
+            if len(nums) == 3:
+                n1, n2, n3 = sorted([int(nums[0]), int(nums[1]), int(nums[2])])
+                key = (n1, n2, n3)
+                actual_tri[key] = float(val)
+
+    if not actual_tri:
+        st.warning("找不到有效的 TRI 組合賠率。")
+        return pd.DataFrame()
+
+    # =========================================================
+    # 5. Henery Model 計算（Trio = 6 個有序機率加總）
+    # =========================================================
+    results = []
+
+    def ordered_prob(a, b, c, gamma):
+        """計算 a > b > c 的有序機率"""
+        p_a = win_probs[a]
+        remaining_after_a = [h for h in horses if h != a]
+        denom_b = sum(win_probs[h] ** gamma for h in remaining_after_a)
+        if denom_b <= 0:
+            return 0.0
+        p_b_given_a = (win_probs[b] ** gamma) / denom_b
+
+        remaining_after_ab = [h for h in remaining_after_a if h != b]
+        denom_c = sum(win_probs[h] ** gamma for h in remaining_after_ab)
+        if denom_c <= 0:
+            return 0.0
+        p_c_given_ab = (win_probs[c] ** gamma) / denom_c
+
+        return p_a * p_b_given_a * p_c_given_ab
+
+    for h1, h2, h3 in itertools.combinations(horses, 3):
+        # 6 個可能名次順序
+        p_tri = 0.0
+        for perm in itertools.permutations([h1, h2, h3]):
+            p_tri += ordered_prob(perm[0], perm[1], perm[2], gamma)
+
+        if p_tri <= 0:
+            continue
+
+        theo_odds = 1.0 / p_tri
+        key = tuple(sorted([h1, h2, h3]))
+        actual_odds = actual_tri.get(key)
+
+        if actual_odds is not None:
+            val_score = actual_odds / theo_odds
+            results.append({
+                "組合": f"{h1}-{h2}-{h3}",
+                "實時TRI": actual_odds,
+                "理論TRI": round(theo_odds, 1),
+                "Value": round(val_score, 2)
+            })
+
+    # =========================================================
+    # 6. 取得排名資料（若有）
+    # =========================================================
+    plus_df_clean = pd.DataFrame(
+        columns=['組合', '排名', '最初排名', '上一次排名']
+    )
+
+    investment_df = st.session_state.get('investment_dict', {}).get('TRI')
+
+    if (
+        not tri_df.empty
+        and investment_df is not None
+        and not investment_df.empty
+    ):
+        try:
+            tables = top(
+                st.session_state.odds_dict["TRI"],
+                investment_df,
+                "TRI"
+            )
+            plus_df = tables.get("plus_df")
+
+            if (
+                isinstance(plus_df, pd.DataFrame)
+                and not plus_df.empty
+                and '組合' in plus_df.columns
+            ):
+                for col in ['排名', '最初排名', '上一次排名']:
+                    if col not in plus_df.columns:
+                        plus_df[col] = ''
+
+                plus_df_clean = plus_df[
+                    ['組合', '排名', '最初排名', '上一次排名']
+                ].copy()
+
+                def normalize_tri_comb(comb_str):
+                    nums = re.findall(r'\d+', str(comb_str))
+                    if len(nums) == 3:
+                        n1, n2, n3 = sorted([int(nums[0]), int(nums[1]), int(nums[2])])
+                        return f"{n1}-{n2}-{n3}"
+                    return comb_str
+
+                plus_df_clean['組合'] = plus_df_clean['組合'].apply(normalize_tri_comb)
+
+        except Exception as e:
+            st.warning(f"單T 排名資料暫時無法載入：{e}")
+
+    # =========================================================
+    # 7. 建立完整 DataFrame
+    # =========================================================
+    full_df = pd.DataFrame(
+        results,
+        columns=['組合', '實時TRI', '理論TRI', 'Value']
+    )
+
+    if not full_df.empty:
+        full_df = pd.merge(
+            full_df,
+            plus_df_clean,
+            on='組合',
+            how='left'
+        )
+
+        for col in ['排名', '最初排名', '上一次排名']:
+            if col not in full_df.columns:
+                full_df[col] = ''
+
+        full_df = full_df[
+            [
+                '組合', '排名', '最初排名', '上一次排名',
+                '實時TRI', '理論TRI', 'Value'
+            ]
+        ]
+
+        # 只保留合理賠率的組合（避免極端高賠率噪音）
+        full_df = full_df[
+            pd.to_numeric(full_df['實時TRI'], errors='coerce') < 500
+        ]
+    else:
+        full_df = pd.DataFrame(
+            columns=[
+                '組合', '排名', '最初排名', '上一次排名',
+                '實時TRI', '理論TRI', 'Value'
+            ]
+        )
+
+    # =========================================================
+    # 8. 全場過熱組合
+    # =========================================================
+    st.error("🔥 **單T 過熱組合 (Value < 0.9)**")
+
+    ov_df = full_df[
+        pd.to_numeric(full_df['Value'], errors='coerce') < 0.9
+    ].copy()
+
+    def get_table_html(df, cmap_name):
+        return (
+            df.style
+            .background_gradient(
+                subset=['Value'],
+                cmap=cmap_name
+            )
+            .format({
+                "實時TRI": "{:.1f}",
+                "理論TRI": "{:.1f}",
+                "Value": "{:.2f}"
+            })
+            .hide(axis='index')
+            .map(
+                highlight_change,
+                subset=['最初排名', '上一次排名']
+            )
+            .set_table_attributes(
+                'style="width:100%; border-collapse:collapse; white-space:nowrap;"'
+            )
+            .to_html()
+        )
+
+    if not ov_df.empty:
+        overheated_df = ov_df.copy()
+        overheated_df['_排名排序'] = pd.to_numeric(
+            overheated_df['排名'], errors='coerce'
+        )
+        overheated_df = (
+            overheated_df
+            .sort_values(
+                ['_排名排序', '實時TRI'],
+                ascending=[True, True],
+                na_position='last'
+            )
+            .head(30)
+            .drop(columns='_排名排序')
+        )
+
+        st.markdown(
+            get_table_html(overheated_df, 'Reds_r'),
+            unsafe_allow_html=True
+        )
+        st.caption("Value = 實時賠率 / 理論賠率。Value < 0.9 代表市場賠率明顯低於 Henery 模型推算（過熱）。")
+    else:
+        st.info("目前無單T 過熱組合 (Value < 0.9)")
+
+    # 額外顯示 Value 最低的前幾名（即使 >0.9 也可參考）
+    if not full_df.empty:
+        st.markdown("---")
+        st.subheader("📉 Value 最低的單T 組合（參考）")
+        lowest_df = (
+            full_df
+            .sort_values('Value', ascending=True)
+            .head(15)
+        )
+        st.markdown(
+            get_table_html(lowest_df, 'YlOrRd_r'),
+            unsafe_allow_html=True
+        )
+
+    return full_df
 # ==================== 4. 主介面邏輯 ====================
 
 # --- 輸入區 ---
@@ -3319,7 +3627,7 @@ with st.sidebar:
     # 監控開關
     monitoring_on = st.toggle("啟動即時監控", value=False)
     keep_keys = ["show_bubble", "show_bar", "show_move_bar", "show_top", "show_henery","bar_key", 
-                 "bubble_key","save_db","show_qin_overall_heat_table","show_money_table","show_moneyflow_alerts","show_prediction_table","show_tri","show_tce"]
+                 "bubble_key","save_db","show_qin_overall_heat_table","show_money_table","show_moneyflow_alerts","show_prediction_table","show_tri","show_tce","show_henery_tri"]
     if st.button("重置所有數據"):
         for key in list(st.session_state.keys()):
             if key not in keep_keys:
@@ -3338,6 +3646,7 @@ with st.sidebar:
     show_qin_overall_heat_table = st.toggle("🎯儲存連贏圖", key="show_qin_overall_heat_table", value=False)
     show_tri = st.toggle("🎯 顯示單T (TRI) 排名", key="show_tri", value=False)
     show_tce = st.toggle("🎯 顯示三重彩 (TCE) 排名", key="show_tce", value=False)
+    show_henery_tri = st.toggle("🚀 顯示單T Henery Model", key="show_henery_tri", value=False)
 # --- 賽事資料加載 ---
 @st.cache_data(ttl=3600)
 def fetch_race_card(date_str, venue):
@@ -4584,7 +4893,9 @@ if monitoring_on:
                 if tables.get("notice_table"):
                     st.write(tables["notice_table"].to_html(), unsafe_allow_html=True)
         
-            
+            if show_henery_tri:
+                print_henery_model_tri(gamma=1.18)
+                
             time.sleep(time_delay)
         
 
