@@ -2120,6 +2120,10 @@ def top(method_odds_df, method_investment_df, method):
 
 def print_top():
   for method in top_list:
+        if method == 'QIN':
+            st.markdown("### 連贏賠率排名")
+        elif method == 'QPL':
+            st.markdown("### 位置Q賠率排名")
                   # --- 1. 時間處理與合併顯示 ---
         HK_TZ = timezone(timedelta(hours=8))
         now = datetime.now(HK_TZ)
@@ -2135,10 +2139,7 @@ def print_top():
         
         last_upd = st.session_state.last_update.strftime('%H:%M:%S') if st.session_state.get('last_update') else "N/A"
         st.markdown(f"#### {time_str} ｜ 📟 數據最後同步: `{last_upd}`")
-        if method == 'QIN':
-            st.markdown("### 連贏賠率排名")
-        elif method == 'QPL':
-            st.markdown("### 位置Q賠率排名")
+        
         tables = top(st.session_state.odds_dict[method], st.session_state.investment_dict[method], method)
         if tables["main_table"]:
             st.write(tables["main_table"].to_html(), unsafe_allow_html=True)
