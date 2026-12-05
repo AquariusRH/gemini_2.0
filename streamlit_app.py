@@ -4372,8 +4372,10 @@ if horse_count < 7:
     print_list = ['WIN&QIN', 'PLA']
 else:
     print_list = ['WIN&QIN', 'PLA&QPL']
-
-top_list = ['QIN']
+if horse_count < 7:
+    top_list = ['QIN']
+else:
+    top_list = ['QIN','QPL']
 methodCHlist = ['連贏']
 for method in methodlist:
     # 確保 odds_dict, investment_dict, overall_investment_dict, diff_dict 都有 WIN/PLA/QIN/QPL 鍵
